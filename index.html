@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Lichess Web Bot</title>
+    <style>
+        body { font-family: sans-serif; max-width: 600px; margin: 40px auto; padding: 20px; background: #161512; color: #bababa; }
+        input, button { padding: 10px; margin: 5px 0; width: 100%; box-sizing: border-box; }
+        button { background: #3692e7; color: white; border: none; cursor: pointer; font-weight: bold; }
+        button:hover { background: #2678c4; }
+        #log { background: #262421; padding: 15px; height: 250px; overflow-y: auto; font-family: monospace; border-radius: 4px; margin-top: 15px; }
+    </style>
+    <!-- Load chess.js for board logic -->
+    <script src="https://cloudflare.com"></script>
+</head>
+<body>
+
+    <h2>Official Lichess Web Bot</h2>
+    <p>Enter your Lichess <b>BOT</b> account API token (requires <code>bot:play</code>, <code>challenge:read</code>, <code>challenge:write</code>).</p>
+    
+    <input type="password" id="apiToken" placeholder="Paste your Lichess API Token here...">
+    <button id="startBtn" onclick="startBot()">Start Bot</button>
+    
+    <div id="log"></div>
+
+    <script>
+        let botId = "";
+        let token = "";
+        let stockfish = null;
+
+        function log(msg) {
+            const logDiv = document.getElementById("log");
+            logDiv.innerHTML += `<div>[${new Date().toLocaleTimeString()}] ${msg}</div>`;
+            logDiv.scrollTop = logDiv.scrollHeight;
+        }
+
+        // Load Stockfish WebAssembly via Blob to avoid cross-origin worker issues
+        async function initStockfish() {
+            log("Loading Stockfish engine...");
+            const response = await fetch("https://cloudflare.com");
+            const scriptText = await response.text();
+            const blob = new Blob([scriptText], { type: "application/javascript" });
+            stockfish = new Worker(URL.createObjectURL(blob));
+            stockfish.postMessage("uci");
+            log("Stockfish ready.");
+        }
+
+        async function startBot() {
+            token = document.getElementById("apiToken").value.trim();
+            if (!token) return alert("Please enter an API token.");
+
+            document.getElementById("startBtn").disabled = true;
+            await initStockfish();
+
+            // 1. Get Bot Account Info
+            const accRes = await fetch("https://lichess.org", {
+                headers: { "Authorization": `Bearer ${token}` }
+            });
+            if (!accRes.ok) {
+                log("Error: Invalid API token.");
+                document.getElementById("startBtn").disabled = false;
+                return;
+            }
+            const accData = await accRes.json();
+            botId = accData.id;
+
+            if (accData.title !== "BOT") {
+                log("Warning: This account is not upgraded to a BOT account yet.");
+            }
+
+            log(`Logged in as ${botId}. Listening for challenges...`);
+            streamEvents();
+        }
+
+        // 2. Stream incoming challenges and game starts
+        async function streamEvents() {
+            const response = await fetch("https://lichess.org", {
+                headers: { "Authorization": `Bearer ${token}` }
+            });
+            const reader = response.body.getReader();
+            const decoder = new TextDecoder();
+
+            while (true) {
+                const { value, done } = await reader.read();
+                if (done) break;
+                const lines = decoder.decode(value).split("\n").filter(Boolean);
+                
+                for (const line of lines) {
+                    const event = JSON.parse(line);
+                    if (event.type === "challenge") {
+                        const c = event.challenge;
+                        if (c.variant.key === "standard") {
+                            log(`Accepting challenge from ${c.challenger.name}...`);
+                            fetch(`https://lichess.org{c.id}/accept`, {
+                                method: "POST",
+                                headers: { "Authorization": `Bearer ${token}` }
+                            });
+                        }
+                    } else if (event.type === "gameStart") {
+                        log(`Game started: ${event.game.id}`);
+                        playGame(event.game.id);
+                    }
+                }
+            }
+        }
+
+        // 3. Play an individual game
+        async function playGame(gameId) {
+            const chess = new Chess();
+            let isWhite = false;
+
+            const response = await fetch(`https://lichess.org{gameId}`, {
+                headers: { "Authorization": `Bearer ${token}` }
+            });
+            const reader = response.body.getReader();
+            const decoder = new TextDecoder();
+
+            while (true) {
+                const { value, done } = await reader.read();
+                if (done) break;
+                const lines = decoder.decode(value).split("\n").filter(Boolean);
+
+                for (const line of lines) {
+                    const event = JSON.parse(line);
+                    let movesStr = "";
+
+                    if (event.type === "gameFull") {
+                        isWhite = event.white.id === botId;
+                        movesStr = event.state.moves;
+                    } else if (event.type === "gameState") {
+                        movesStr = event.moves;
+                        if (event.status !== "started") {
+                            log(`Game ${gameId} ended (${event.status}).`);
+                            return;
+                        }
+                    } else {
+                        continue;
+                    }
+
+                    // Update board
+                    chess.reset();
+                    if (movesStr) {
+                        movesStr.split(" ").forEach(m => chess.move(m, { sloppy: true }));
+                    }
+
+                    // Check if it is the bot's turn
+                    const isMyTurn = (chess.turn() === "w" && isWhite) || (chess.turn() === "b" && !isWhite);
+                    if (isMyTurn && !chess.game_over()) {
+                        makeBestMove(gameId, chess.fen());
+                    }
+                }
+            }
+        }
+
+        // 4. Ask Stockfish for the best move and send to Lichess
+        function makeBestMove(gameId, fen) {
+            stockfish.onmessage = function(event) {
+                const line = event.data;
+                if (line.startsWith("bestmove")) {
+                    const bestMove = line.split(" ")[1];
+                    fetch(`https://lichess.org{gameId}/move/${bestMove}`, {
+                        method: "POST",
+                        headers: { "Authorization": `Bearer ${token}` }
+                    });
+                }
+            };
+            stockfish.postMessage(`position fen ${fen}`);
+            stockfish.postMessage("go movetime 300"); // Think for 300ms
+        }
+    </script>
+</body>
+</html>
